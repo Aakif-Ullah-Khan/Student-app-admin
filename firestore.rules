@@ -1,0 +1,591 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Firestore structures
+// shared between the React Web Admin Panel and the Expo Teacher App:
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, must equal userId, 1..128 chars)
+//   - name: string (required, 1..100 chars)
+//   - email: string (required, valid email, <= 254 chars; immutable for teachers, must match auth token email on self-signup)
+//   - role: string (required, 'teacher' | 'admin'; self-signup restricted to 'teacher'; immutable for teachers)
+//   - approvalStatus: string (optional on legacy teacher signup, else 'pending' | 'approved' | 'rejected'; self-signup may only omit or set 'pending'; immutable for teachers)
+//   - isActive: bool (optional on legacy teacher signup, else bool; self-signup may only omit or set false; immutable for teachers)
+//   - rejectionReason: string (optional, 0..500 chars; disallowed on teacher self-signup; immutable for teachers)
+//   - approvedBy: string | null (optional, 1..128 chars or null; disallowed on teacher self-signup; immutable for teachers)
+//   - approvedAt: timestamp | null (optional, timestamp or null; disallowed on teacher self-signup; immutable for teachers)
+//   - phone: string (optional, 0..30 chars; teacher-updatable)
+//   - department: string (optional, 0..100 chars; immutable for teachers)
+//   - createdAt: timestamp (required, immutable; must equal request.time on teacher self-signup)
+//   - updatedAt: timestamp (required; must equal request.time on teacher self-signup/update)
+//
+// Collection: classes
+// Document ID: {classId}
+// Fields:
+//   - id: string (required, immutable, must equal classId, 1..128 chars)
+//   - name: string (required, 1..100 chars)
+//   - subject: string (required, 1..100 chars)
+//   - section: string (required, 0..50 chars)
+//   - room: string (required, 0..50 chars)
+//   - time: string (required, 0..50 chars)
+//   - teacherId: string | null (required, 1..128 chars or null)
+//   - teacherName: string (required, 0..100 chars; must be '' when teacherId is null)
+//   - studentCount: int (required, 0..10000)
+//   - isArchived: bool (required)
+//   - createdBy: string (required, immutable, 1..128 chars)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Subcollection: classes/{classId}/students (and collectionGroup: /{path=**}/students/{studentId})
+// Document ID: {studentId}
+// Fields:
+//   - id: string (required, immutable, must equal studentId, 1..128 chars)
+//   - classId: string (required, immutable, must equal parent classId, 1..128 chars)
+//   - rollNo: string (required, 1..50 chars)
+//   - name: string (required, 1..100 chars)
+//   - guardianName: string (required, 0..100 chars)
+//   - guardianPhone: string (required, 0..30 chars)
+//   - isActive: bool (required)
+//   - createdBy: string (required, immutable, 1..128 chars)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (required)
+//
+// Collection: attendance
+// Document ID: {sessionId} (`${date}_${classId}`)
+// Fields:
+//   - id: string (required, immutable, must equal sessionId, 1..150 chars)
+//   - date: string (required, immutable, YYYY-MM-DD)
+//   - classId: string (required, immutable, 1..128 chars)
+//   - className: string (required, 1..100 chars)
+//   - subject: string (required, 1..100 chars)
+//   - teacherId: string (required, immutable for teachers, 1..128 chars)
+//   - markedByUid: string (required, 1..128 chars; must equal auth.uid for teachers)
+//   - markedByName: string (required, 1..100 chars)
+//   - isLocked: bool (required; must be false on teacher create/update)
+//   - summary: map (required, exact keys: present, absent, late, total; ints >= 0, present + absent + late == total == records.size())
+//   - records: map (required, <= 500 entries, values in ['present', 'absent', 'late'])
+//   - createdAt: timestamp (required, immutable; must equal request.time on teacher create)
+//   - updatedAt: timestamp (required; must equal request.time on teacher create/update)
+//
+// Collection: settings
+// Document ID: appControl
+// Fields:
+//   - allowSignup: bool (required)
+//   - enableLateStatus: bool (required)
+//   - attendanceLockHours: number (required, 1..168)
+//   - lowAttendanceThreshold: number (required, 10..100)
+//   - announcement: map (required, exact keys: enabled (bool), title (string 0..120), message (string 0..1000))
+//   - updatedBy: string (required, 1..128 chars)
+//   - updatedAt: timestamp (required)
+//
+// Collection: auditLogs
+// Document ID: {logId} (auto-generated)
+// Fields (create-only, immutable):
+//   - action: string (required, 1..60 chars)
+//   - actorUid: string (required, must equal auth.uid, 1..128 chars)
+//   - actorName: string (required, 1..120 chars)
+//   - targetType: string (required, 1..40 chars)
+//   - targetId: string (required, 1..2000 chars)
+//   - details: string (required, 1..1000 chars)
+//   - createdAt: timestamp (required, must equal request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateKey(dateStr) {
+      return dateStr is string &&
+        dateStr.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$");
+    }
+
+    function userExists() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('role', '') == "admin" ||
+        (
+          userExists() &&
+          currentUserDoc().get('role', '') == "admin" &&
+          currentUserDoc().get('isActive', true) == true
+        )
+      );
+    }
+
+    function isApprovedActiveTeacher() {
+      return userExists() &&
+        currentUserDoc().get('role', '') == "teacher" &&
+        currentUserDoc().get('approvalStatus', '') == "approved" &&
+        currentUserDoc().get('isActive', false) == true;
+    }
+
+    function isTeacherAssignedToClass(classId) {
+      return isApprovedActiveTeacher() &&
+        classId is string &&
+        classId.size() >= 1 &&
+        exists(/databases/$(database)/documents/classes/$(classId)) &&
+        get(/databases/$(database)/documents/classes/$(classId)).data.get('teacherId', null) == request.auth.uid &&
+        get(/databases/$(database)/documents/classes/$(classId)).data.get('isArchived', true) == false;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in both create and update)
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      let allowedFields = [
+        'uid',
+        'name',
+        'email',
+        'role',
+        'approvalStatus',
+        'isActive',
+        'rejectionReason',
+        'approvedBy',
+        'approvedAt',
+        'phone',
+        'department',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('uid', 1, 128) &&
+        data.uid == userId &&
+        validStringLength('name', 1, 100) &&
+        isValidEmail(data.email) &&
+        data.role in ['teacher', 'admin'] &&
+        (!('approvalStatus' in data) || data.approvalStatus in ['pending', 'approved', 'rejected']) &&
+        (!('isActive' in data) || data.isActive is bool) &&
+        isValidOptionalString('rejectionReason', 0, 500) &&
+        (!('approvedBy' in data) || data.approvedBy == null || (data.approvedBy is string && data.approvedBy.size() >= 1 && data.approvedBy.size() <= 128)) &&
+        (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp) &&
+        isValidOptionalString('phone', 0, 30) &&
+        isValidOptionalString('department', 0, 100) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherSelfSignup(data) {
+      return uidUnchanged() &&
+        data.role == "teacher" &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        data.email.lower() == request.auth.token.email.lower() &&
+        !('rejectionReason' in data) &&
+        !('approvedBy' in data) &&
+        !('approvedAt' in data) &&
+        (
+          (!('approvalStatus' in data) && !('isActive' in data)) ||
+          (
+            'approvalStatus' in data &&
+            'isActive' in data &&
+            data.approvalStatus == "pending" &&
+            data.isActive == false
+          )
+        ) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidTeacherSelfUpdate() {
+      return uidNotModified() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'updatedAt']) &&
+        areImmutableFieldsUnchanged([
+          'uid',
+          'email',
+          'role',
+          'approvalStatus',
+          'isActive',
+          'rejectionReason',
+          'approvedBy',
+          'approvedAt',
+          'department',
+          'createdAt'
+        ]) &&
+        request.resource.data.updatedAt == request.time;
+    }
+
+    function isValidClass(data, classId) {
+      let allowedFields = [
+        'id',
+        'name',
+        'subject',
+        'section',
+        'room',
+        'time',
+        'teacherId',
+        'teacherName',
+        'studentCount',
+        'isArchived',
+        'createdBy',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(allowedFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('id', 1, 128) &&
+        data.id == classId &&
+        validStringLength('name', 1, 100) &&
+        validStringLength('subject', 1, 100) &&
+        validStringLength('section', 0, 50) &&
+        validStringLength('room', 0, 50) &&
+        validStringLength('time', 0, 50) &&
+        (data.teacherId == null || (data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128)) &&
+        validStringLength('teacherName', 0, 100) &&
+        (data.teacherId != null || data.teacherName == '') &&
+        data.studentCount is int &&
+        data.studentCount >= 0 &&
+        data.studentCount <= 10000 &&
+        data.isArchived is bool &&
+        validStringLength('createdBy', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudent(data, classId, studentId) {
+      let allowedFields = [
+        'id',
+        'classId',
+        'rollNo',
+        'name',
+        'guardianName',
+        'guardianPhone',
+        'isActive',
+        'createdBy',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(allowedFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('id', 1, 128) &&
+        data.id == studentId &&
+        validStringLength('classId', 1, 128) &&
+        data.classId == classId &&
+        validStringLength('rollNo', 1, 50) &&
+        validStringLength('name', 1, 100) &&
+        validStringLength('guardianName', 0, 100) &&
+        validStringLength('guardianPhone', 0, 30) &&
+        data.isActive is bool &&
+        validStringLength('createdBy', 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data, sessionId) {
+      let allowedFields = [
+        'id',
+        'date',
+        'classId',
+        'className',
+        'subject',
+        'teacherId',
+        'markedByUid',
+        'markedByName',
+        'isLocked',
+        'summary',
+        'records',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasRequiredFields(allowedFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('id', 1, 150) &&
+        data.id == sessionId &&
+        isValidDateKey(data.date) &&
+        validStringLength('classId', 1, 128) &&
+        sessionId == data.date + "_" + data.classId &&
+        validStringLength('className', 1, 100) &&
+        validStringLength('subject', 1, 100) &&
+        validStringLength('teacherId', 1, 128) &&
+        validStringLength('markedByUid', 1, 128) &&
+        validStringLength('markedByName', 1, 100) &&
+        data.isLocked is bool &&
+        data.records is map &&
+        data.records.size() <= 500 &&
+        data.records.values().hasOnly(['present', 'absent', 'late']) &&
+        data.summary is map &&
+        data.summary.keys().hasAll(['present', 'absent', 'late', 'total']) &&
+        data.summary.keys().hasOnly(['present', 'absent', 'late', 'total']) &&
+        data.summary.present is int &&
+        data.summary.present >= 0 &&
+        data.summary.present <= 5000 &&
+        data.summary.absent is int &&
+        data.summary.absent >= 0 &&
+        data.summary.absent <= 5000 &&
+        data.summary.late is int &&
+        data.summary.late >= 0 &&
+        data.summary.late <= 5000 &&
+        data.summary.total is int &&
+        data.summary.total >= 0 &&
+        data.summary.total <= 5000 &&
+        data.summary.present + data.summary.absent + data.summary.late == data.summary.total &&
+        data.summary.total == data.records.size() &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAppControlSettings(data) {
+      let allowedFields = [
+        'allowSignup',
+        'enableLateStatus',
+        'attendanceLockHours',
+        'lowAttendanceThreshold',
+        'announcement',
+        'updatedBy',
+        'updatedAt'
+      ];
+      return hasRequiredFields(allowedFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        data.allowSignup is bool &&
+        data.enableLateStatus is bool &&
+        data.attendanceLockHours is number &&
+        data.attendanceLockHours >= 1 &&
+        data.attendanceLockHours <= 168 &&
+        data.lowAttendanceThreshold is number &&
+        data.lowAttendanceThreshold >= 10 &&
+        data.lowAttendanceThreshold <= 100 &&
+        data.announcement is map &&
+        data.announcement.keys().hasAll(['enabled', 'title', 'message']) &&
+        data.announcement.keys().hasOnly(['enabled', 'title', 'message']) &&
+        data.announcement.enabled is bool &&
+        data.announcement.title is string &&
+        data.announcement.title.size() <= 120 &&
+        data.announcement.message is string &&
+        data.announcement.message.size() <= 1000 &&
+        validStringLength('updatedBy', 1, 128) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      let allowedFields = [
+        'action',
+        'actorUid',
+        'actorName',
+        'targetType',
+        'targetId',
+        'details',
+        'createdAt'
+      ];
+      return hasRequiredFields(allowedFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('action', 1, 60) &&
+        validStringLength('actorUid', 1, 128) &&
+        data.actorUid == request.auth.uid &&
+        validStringLength('actorName', 1, 120) &&
+        validStringLength('targetType', 1, 40) &&
+        validStringLength('targetId', 1, 2000) &&
+        validStringLength('details', 1, 1000) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Default deny any unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      allow read: if isAdmin() || isOwner(userId);
+
+      allow create: if isSignedIn() &&
+        isValidUser(request.resource.data, userId) &&
+        (
+          isAdmin() ||
+          (isOwner(userId) && isValidTeacherSelfSignup(request.resource.data))
+        );
+
+      allow update: if isSignedIn() &&
+        isValidUser(request.resource.data, userId) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        (
+          isAdmin() ||
+          (isOwner(userId) && isValidTeacherSelfUpdate())
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    match /classes/{classId} {
+      allow read: if isAdmin() || (
+        isApprovedActiveTeacher() &&
+        resource.data.teacherId == request.auth.uid &&
+        resource.data.isArchived == false
+      );
+
+      allow create: if isAdmin() && isValidClass(request.resource.data, classId);
+
+      allow update: if isAdmin() &&
+        isValidClass(request.resource.data, classId) &&
+        areImmutableFieldsUnchanged(['id', 'createdBy', 'createdAt']);
+
+      allow delete: if isAdmin();
+
+      match /students/{studentId} {
+        allow read: if isAdmin() || isTeacherAssignedToClass(classId);
+
+        allow create: if isAdmin() &&
+          (
+            exists(/databases/$(database)/documents/classes/$(classId)) ||
+            existsAfter(/databases/$(database)/documents/classes/$(classId))
+          ) &&
+          isValidStudent(request.resource.data, classId, studentId);
+
+        allow update: if isAdmin() &&
+          isValidStudent(request.resource.data, classId, studentId) &&
+          areImmutableFieldsUnchanged(['id', 'classId', 'createdBy', 'createdAt']);
+
+        allow delete: if isAdmin();
+      }
+    }
+
+    // Admin-only collectionGroup read across all class student rosters
+    match /{path=**}/students/{studentId} {
+      allow read: if isAdmin();
+    }
+
+    match /attendance/{sessionId} {
+      // Allows getDoc on non-existent ${date}_${classId} only if teacher is assigned to that class
+      allow get: if isAdmin() ||
+        (
+          resource == null &&
+          sessionId.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])_.+$") &&
+          isTeacherAssignedToClass(sessionId[11:sessionId.size()])
+        ) ||
+        (
+          resource != null &&
+          'classId' in resource.data &&
+          resource.data.classId is string &&
+          isTeacherAssignedToClass(resource.data.classId)
+        );
+
+      allow list: if isAdmin() || isTeacherAssignedToClass(resource.data.classId);
+
+      allow create: if isSignedIn() &&
+        isValidAttendance(request.resource.data, sessionId) &&
+        (
+          (
+            isAdmin() &&
+            exists(/databases/$(database)/documents/classes/$(request.resource.data.classId))
+          ) ||
+          (
+            isTeacherAssignedToClass(request.resource.data.classId) &&
+            request.resource.data.teacherId == request.auth.uid &&
+            request.resource.data.markedByUid == request.auth.uid &&
+            request.resource.data.isLocked == false &&
+            request.resource.data.createdAt == request.time &&
+            request.resource.data.updatedAt == request.time
+          )
+        );
+
+      allow update: if isSignedIn() &&
+        isValidAttendance(request.resource.data, sessionId) &&
+        areImmutableFieldsUnchanged(['id', 'classId', 'date', 'createdAt']) &&
+        (
+          isAdmin() ||
+          (
+            isTeacherAssignedToClass(resource.data.classId) &&
+            resource.data.isLocked == false &&
+            request.resource.data.isLocked == false &&
+            request.resource.data.teacherId == resource.data.teacherId &&
+            request.resource.data.markedByUid == request.auth.uid &&
+            request.resource.data.updatedAt == request.time
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    match /settings/{docId} {
+      // Only settings/appControl is readable before login (for allowSignup check)
+      allow get: if docId == 'appControl' || isAdmin();
+      allow list: if isAdmin();
+
+      allow create, update: if isAdmin() &&
+        docId == 'appControl' &&
+        isValidAppControlSettings(request.resource.data);
+
+      allow delete: if isAdmin() && docId == 'appControl';
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && isValidAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+  }
+}
