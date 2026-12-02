@@ -1,13 +1,23 @@
+import { deleteApp, initializeApp } from 'firebase/app'
+import {
+  createUserWithEmailAndPassword,
+  deleteUser,
+  initializeAuth,
+  inMemoryPersistence,
+  signOut,
+  updateProfile,
+} from 'firebase/auth'
 import {
   collection,
   doc,
   onSnapshot,
   serverTimestamp,
+  setDoc,
   updateDoc,
   type Timestamp,
   type Unsubscribe,
 } from 'firebase/firestore'
-import { db } from '../lib/firebase'
+import { app, db } from '../lib/firebase'
 import type { ApprovalStatus, UserProfile, UserRole } from '../types/models'
 import { compareNatural } from '../utils/formatters'
 import { logAdminAction } from './auditService'
@@ -79,6 +89,118 @@ export function subscribeUsers(
     },
     onError,
   )
+}
+
+export interface CreateUserByAdminInput {
+  name: string
+  email: string
+  password: string
+  role: UserRole
+  phone?: string
+  department?: string
+  adminUid: string
+  adminName: string
+}
+
+/**
+ * Creates a Firebase Auth user using an isolated in-memory secondary Firebase app
+ * so the currently logged-in Admin session stays active, then saves `users/{uid}`.
+ */
+export async function createUserAccountByAdmin({
+  name,
+  email,
+  password,
+  role,
+  phone = '',
+  department = '',
+  adminUid,
+  adminName,
+}: CreateUserByAdminInput): Promise<string> {
+  const cleanName = name.trim()
+  const cleanEmail = email.trim().toLowerCase()
+  const cleanPhone = phone.trim()
+  const cleanDepartment = department.trim()
+
+  const secondaryApp = initializeApp(
+    app.options,
+    `user-creator-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  )
+  const secondaryAuth = initializeAuth(secondaryApp, {
+    persistence: inMemoryPersistence,
+  })
+
+  try {
+    const credential = await createUserWithEmailAndPassword(
+      secondaryAuth,
+      cleanEmail,
+      password,
+    )
+
+    try {
+      await updateProfile(credential.user, { displayName: cleanName })
+
+      await setDoc(doc(db, USERS_COLLECTION, credential.user.uid), {
+        uid: credential.user.uid,
+        name: cleanName,
+        email: cleanEmail,
+        role,
+        approvalStatus: 'approved',
+        isActive: true,
+        ...(cleanPhone ? { phone: cleanPhone } : {}),
+        ...(cleanDepartment ? { department: cleanDepartment } : {}),
+        approvedBy: adminUid || null,
+        approvedAt: serverTimestamp(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    } catch (error) {
+      await deleteUser(credential.user).catch(() => {})
+      throw error
+    }
+
+    await logAdminAction({
+      action: 'CREATE_USER',
+      actorUid: adminUid,
+      actorName: adminName,
+      targetType: 'user',
+      targetId: credential.user.uid,
+      details: `Created ${role} account for ${cleanName} (${cleanEmail})`,
+    })
+
+    return credential.user.uid
+  } finally {
+    await signOut(secondaryAuth).catch(() => {})
+    await deleteApp(secondaryApp).catch(() => {})
+  }
+}
+
+export async function updateUserRole(
+  targetUser: UserProfile,
+  nextRole: UserRole,
+  adminUid: string,
+  adminName: string,
+): Promise<void> {
+  if (targetUser.role === nextRole) return
+
+  await updateDoc(doc(db, USERS_COLLECTION, targetUser.uid), {
+    role: nextRole,
+    ...(nextRole === 'admin'
+      ? {
+          approvalStatus: 'approved',
+          isActive: true,
+        }
+      : {}),
+    updatedAt: serverTimestamp(),
+  })
+
+  await logAdminAction({
+    action: 'CHANGE_USER_ROLE',
+    actorUid: adminUid,
+    actorName: adminName,
+    targetType: 'user',
+    targetId: targetUser.uid,
+    details: `Changed role for ${targetUser.name || targetUser.email} from ${targetUser.role} to ${nextRole}`,
+  })
 }
 
 export async function approveTeacher(

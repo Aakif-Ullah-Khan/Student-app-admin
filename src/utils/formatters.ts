@@ -9,6 +9,10 @@ const FIREBASE_ERROR_MESSAGES: Record<string, string> = {
   'auth/wrong-password': 'Incorrect password. Please try again.',
   'auth/invalid-credential':
     'Invalid email or password. Please check your credentials.',
+  'auth/email-already-in-use':
+    'An account with this email address already exists.',
+  'auth/weak-password':
+    'Password is too weak. Please use at least 6 characters.',
   'auth/too-many-requests':
     'Too many attempts. Please wait a moment and try again.',
   'auth/network-request-failed':

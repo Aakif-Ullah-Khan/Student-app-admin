@@ -69,6 +69,10 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
     () => users.filter((u) => u.role === 'teacher'),
     [users],
   )
+  const admins = useMemo(
+    () => users.filter((u) => u.role === 'admin'),
+    [users],
+  )
   const approvedTeachers = useMemo(
     () =>
       teachers.filter(
@@ -91,6 +95,7 @@ export function AdminDataProvider({ children }: { children: ReactNode }) {
         classes,
         users,
         teachers,
+        admins,
         approvedTeachers,
         pendingTeachers,
         isLoading,

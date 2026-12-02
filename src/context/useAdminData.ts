@@ -5,6 +5,7 @@ export interface AdminDataContextValue {
   classes: ClassDoc[]
   users: UserProfile[]
   teachers: UserProfile[]
+  admins: UserProfile[]
   approvedTeachers: UserProfile[]
   pendingTeachers: UserProfile[]
   isLoading: boolean
